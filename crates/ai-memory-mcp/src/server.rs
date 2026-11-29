@@ -217,7 +217,8 @@ Tool index (each tool's full routing follows):\n\
   proposing architecture; `memory_read_page` a page's full body (query hits \
   are snippets); `memory_recent` newest pages; `memory_briefing` structured \
   JSON snapshot; `memory_explore` prose catch-up; `memory_status` health and \
-  counts; `memory_read_session_observations` one session's raw captured \
+  counts; `memory_list_projects` exact scope names; \
+  `memory_read_session_observations` one session's raw captured \
   prompts and tool events.\n\
 - Handoffs: `memory_handoff_begin` only when the user wraps up the session; \
   `memory_handoff_list` open handoffs, read-only; `memory_handoff_accept` \
@@ -274,6 +275,14 @@ Tool index (each tool's full routing follows):\n\
   been going on lately'. Returns the N most-recent pages.\n\
 - `memory_status` — when the user asks 'is ai-memory healthy' or \
   'how big is the knowledge base'. Returns lifetime counts.\n\
+- `memory_list_projects` — when you must name a `workspace` + `project` \
+  pair and no `.ai-memory.toml` or git remote gives the exact spelling, or \
+  the user asks which projects this server holds. READ-ONLY and needs no \
+  project scope: every readable workspace and project comes back with its \
+  stable `project_id` and counts, so the server's own spelling (legacy and \
+  canonical keys included) is what you pass on to other tools. A \
+  restricted repository you hold no grant on is absent by name and id. \
+  Never invent a project name instead.\n\
 - `memory_briefing` — when the user wants a STRUCTURED snapshot \
   (counts + 7d/30d activity + rules + recent pages + a bounded `pinned` \
   list of the project's pinned standing-context pages, JSON, no LLM \
@@ -892,6 +901,29 @@ struct RecentArgs {
 }
 
 #[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
+struct ListProjectsArgs {
+    /// Restrict the listing to one workspace name. Omit it to list every
+    /// workspace the caller may read.
+    #[serde(default)]
+    workspace: Option<String>,
+    /// Maximum number of project rows to return (default 50, max 200).
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+/// `memory_list_projects` response: the scope-discovery answer, in the store's
+/// order (most recent activity first).
+#[derive(Debug, Serialize)]
+struct ListProjectsResponse {
+    workspaces: Vec<ai_memory_store::WorkspaceSummary>,
+    projects: Vec<ai_memory_store::ProjectSummary>,
+    /// Rows that matched before `limit` was applied.
+    total_projects: usize,
+    /// True when `limit` withheld rows the caller could otherwise see.
+    truncated: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
 struct StatusArgs {
     /// Project to report counts for. Session-aware clients may omit it for the
     /// current project. Static MCP clients must pass it together with
@@ -1307,6 +1339,7 @@ fn tool_call_is_write(tool: &str) -> bool {
             | "memory_briefing"
             | "memory_explore"
             | "memory_status"
+            | "memory_list_projects"
             | "memory_handoff_list"
             | "memory_message_list"
             | "memory_install_self_routing"
@@ -7884,6 +7917,67 @@ impl AiMemoryServer {
         ok_json(&response)
     }
 
+    /// List the workspaces and projects this server holds.
+    #[tool(
+        annotations(
+            title = "List projects",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        ),
+        description = "List the workspaces and projects this server holds, \
+        read-only and without needing a project scope. Each project row \
+        carries the server's own `workspace_name` + `project_name`, the \
+        stable `project_id`, and unexpired page, session and observation \
+        counts; workspaces carry their project and page counts. Call it \
+        when you must name an exact `workspace` + `project` pair and no \
+        `.ai-memory.toml` or git remote gives you that spelling: a \
+        project's legacy or canonical key is listed the way every other \
+        project-scoped tool accepts it, so never invent a name from the \
+        checkout folder. A restricted repository you hold no grant on is \
+        absent by name and id, exactly as search hides it. Rows are ordered \
+        by most recent activity; `workspace` narrows the listing to one \
+        workspace and `limit` (default 50, max 200) reports `truncated` \
+        when it withheld rows."
+    )]
+    async fn memory_list_projects(
+        &self,
+        Parameters(args): Parameters<ListProjectsArgs>,
+        OptionalParts(parts): OptionalParts,
+    ) -> Result<CallToolResult, McpError> {
+        let viewer = Self::viewer_from_parts(Some(&parts));
+        let workspaces = self
+            .reader
+            .list_workspaces_with_stats(viewer)
+            .await
+            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+        let workspace = args
+            .workspace
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty());
+        let mut projects = match workspace {
+            Some(name) => {
+                self.reader
+                    .list_projects_with_stats_for_workspace(name.to_string(), viewer)
+                    .await
+            }
+            None => self.reader.list_projects_with_stats(viewer).await,
+        }
+        .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+        let total_projects = projects.len();
+        let limit = args.limit.unwrap_or(50).clamp(1, 200);
+        let truncated = total_projects > limit;
+        projects.truncate(limit);
+        ok_json(&ListProjectsResponse {
+            workspaces,
+            projects,
+            total_projects,
+            truncated,
+        })
+    }
+
     /// Composite "what's going on" snapshot — structured data only,
     /// no LLM call. Pair with `memory_explore` if you want prose.
     #[tool(
@@ -11463,6 +11557,7 @@ mod tests {
         "memory_query",
         "memory_recent",
         "memory_status",
+        "memory_list_projects",
         "memory_briefing",
         "memory_explore",
         "memory_handoff_accept",
@@ -11493,6 +11588,7 @@ mod tests {
         "memory_query",
         "memory_recent",
         "memory_status",
+        "memory_list_projects",
         "memory_briefing",
         "memory_explore",
         "memory_handoff_accept",
@@ -28354,6 +28450,213 @@ mod tests {
         assert!(select_bumpable(&mut seen, vec![page], Some(&alice), t10, cooldown).is_empty());
         assert!(select_bumpable(&mut seen, vec![page], Some(&bob), t10, cooldown).is_empty());
     }
+    /// `memory_list_projects` is the read-only scope-discovery answer: the
+    /// server's own spelling for every project the caller may read, so an
+    /// agent stops guessing a name from its checkout folder.
+    #[tokio::test]
+    async fn memory_list_projects_lists_scopes_counts_and_narrows_to_a_workspace() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let ws = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let app = store
+            .writer
+            .get_or_create_project(ws, "app", None)
+            .await
+            .unwrap();
+        store
+            .writer
+            .get_or_create_project(ws, "ops", None)
+            .await
+            .unwrap();
+        store
+            .writer
+            .upsert_page(NewPage {
+                workspace_id: ws,
+                project_id: app,
+                path: PagePath::new("notes/a.md").unwrap(),
+                title: "A".into(),
+                body: "# A\n\nlisted.".into(),
+                tier: Tier::Semantic,
+                frontmatter_json: serde_json::json!({}),
+                pinned: false,
+                links: Vec::new(),
+                author_id: None,
+                expires_at: None,
+                entities: Vec::new(),
+                evidence: Vec::new(),
+            })
+            .await
+            .unwrap();
+        let server = AiMemoryServer::new(store.reader.clone(), store.writer.clone(), ws, app);
+        let list = |workspace: Option<&str>, limit: Option<usize>| ListProjectsArgs {
+            workspace: workspace.map(str::to_owned),
+            limit,
+        };
+
+        let listed = call_tool_json(
+            server
+                .memory_list_projects(
+                    Parameters(list(None, None)),
+                    OptionalParts(test_parts_default()),
+                )
+                .await
+                .unwrap(),
+        );
+        let projects = listed["projects"].as_array().unwrap();
+        assert_eq!(projects.len(), 2, "{listed}");
+        let app_row = projects
+            .iter()
+            .find(|row| row["project_name"] == "app")
+            .unwrap_or_else(|| panic!("the caller's project is missing: {listed}"));
+        assert_eq!(app_row["project_id"], serde_json::json!(app.to_string()));
+        assert_eq!(app_row["workspace_name"], serde_json::json!("default"));
+        assert_eq!(app_row["page_count"], serde_json::json!(1));
+        assert_eq!(listed["total_projects"], serde_json::json!(2));
+        assert_eq!(listed["truncated"], serde_json::json!(false));
+        assert!(
+            listed["workspaces"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["workspace_name"] == "default"
+                    && row["project_count"] == serde_json::json!(2)),
+            "the workspace row must carry its project count: {listed}"
+        );
+
+        // A limit that withholds a row says so instead of looking complete.
+        let narrowed = call_tool_json(
+            server
+                .memory_list_projects(
+                    Parameters(list(Some("default"), Some(1))),
+                    OptionalParts(test_parts_default()),
+                )
+                .await
+                .unwrap(),
+        );
+        assert_eq!(narrowed["total_projects"], serde_json::json!(2));
+        assert_eq!(narrowed["projects"].as_array().unwrap().len(), 1);
+        assert_eq!(narrowed["truncated"], serde_json::json!(true));
+
+        // An unknown workspace is an empty listing, not every workspace.
+        let unknown = call_tool_json(
+            server
+                .memory_list_projects(
+                    Parameters(list(Some("nope"), None)),
+                    OptionalParts(test_parts_default()),
+                )
+                .await
+                .unwrap(),
+        );
+        assert!(unknown["projects"].as_array().unwrap().is_empty());
+    }
+
+    /// Adversarial (#708): the listing crosses projects by design, so an
+    /// ungranted viewer must not learn a restricted repository's name *or* its
+    /// id from it, while the operator still sees the row.
+    #[tokio::test]
+    async fn memory_list_projects_hides_a_restricted_project_from_an_ungranted_viewer() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let ws = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let open = store
+            .writer
+            .get_or_create_project(ws, "open-project", None)
+            .await
+            .unwrap();
+        let secret = store
+            .writer
+            .get_or_create_project(ws, "secret-project", None)
+            .await
+            .unwrap();
+        store
+            .writer
+            .set_access_mode(secret, ai_memory_store::AccessMode::Restricted)
+            .await
+            .unwrap();
+        let bob = store
+            .writer
+            .create_human_user(
+                NewUser {
+                    username: "bob".into(),
+                    name: None,
+                    email: None,
+                },
+                ai_memory_core::UserRole::User,
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+        let server = AiMemoryServer::new(store.reader.clone(), store.writer.clone(), ws, open);
+        let as_bob = || {
+            let mut parts = test_parts_default();
+            parts.extensions.insert(AuthLevel::User);
+            parts.extensions.insert(bob);
+            parts
+                .extensions
+                .insert(ai_memory_core::AuthorizedViewer(bob));
+            OptionalParts(parts)
+        };
+
+        let listed = call_tool_json(
+            server
+                .memory_list_projects(
+                    Parameters(ListProjectsArgs {
+                        workspace: None,
+                        limit: None,
+                    }),
+                    as_bob(),
+                )
+                .await
+                .unwrap(),
+        );
+        let rows = listed["projects"].as_array().unwrap();
+        assert!(
+            rows.iter().any(|row| row["project_name"] == "open-project"),
+            "an open project must stay listed: {listed}"
+        );
+        assert!(
+            !rows
+                .iter()
+                .any(|row| row["project_name"] == "secret-project"),
+            "a restricted project's name must not leak: {listed}"
+        );
+        assert!(
+            !listed.to_string().contains(&secret.to_string()),
+            "a restricted project's id must not leak: {listed}"
+        );
+
+        let operator = call_tool_json(
+            server
+                .memory_list_projects(
+                    Parameters(ListProjectsArgs {
+                        workspace: None,
+                        limit: None,
+                    }),
+                    OptionalParts(test_parts_default()),
+                )
+                .await
+                .unwrap(),
+        );
+        assert!(
+            operator["projects"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["project_name"] == "secret-project"
+                    && row["project_id"] == serde_json::json!(secret.to_string())),
+            "the operator's control row must be listed: {operator}"
+        );
+    }
+
     #[test]
     fn tool_write_classification_fails_toward_write() {
         for read in [
@@ -28364,6 +28667,7 @@ mod tests {
             "memory_briefing",
             "memory_explore",
             "memory_status",
+            "memory_list_projects",
             "memory_handoff_list",
             "memory_message_list",
             "memory_install_self_routing",

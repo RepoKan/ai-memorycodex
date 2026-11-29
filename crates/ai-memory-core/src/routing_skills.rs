@@ -136,6 +136,7 @@ mod tests {
         ("memory_read_page", "ai-memory-retrieval"),
         ("memory_read_session_observations", "ai-memory-retrieval"),
         ("memory_status", "ai-memory-retrieval"),
+        ("memory_list_projects", "ai-memory-retrieval"),
         ("memory_briefing", "ai-memory-retrieval"),
         ("memory_explore", "ai-memory-retrieval"),
         ("memory_handoff_accept", "ai-memory-handoff"),

@@ -176,6 +176,7 @@ scope. Arguments are the server's wire names in camelCase
 
 Not wrapped (call them with `callTool`):
 
+- `memory_list_projects`: scope discovery for agents; a typed client already knows the scope it was configured with
 - `memory_consolidate`: maintenance job that needs the server's LLM; use callTool
 - `memory_lint`: maintenance job that needs the server's LLM; use callTool
 - `memory_auto_improve`: maintenance job that needs the server's LLM; use callTool

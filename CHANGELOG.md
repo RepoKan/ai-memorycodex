@@ -169,6 +169,14 @@ version in [`docs/changelog/`](docs/changelog/):
   `AI_MEMORY_HOOK_ABSOLUTE_PATHS=1`, to keep absolute paths. Hermes and
   Pool, which do not run hooks through a shell, keep absolute paths (#2035)
 - Returned to the workstream picker after a harness launched by `ai-memory resume` exits, including on Ctrl+C.
+- Added the read-only `memory_list_projects` MCP tool, which lists every
+  workspace and project this server holds with each row's stable `project_id`
+  and unexpired page, session and observation counts. It needs no project
+  scope, so an agent that must pass an exact `workspace` + `project` pair and
+  has no `.ai-memory.toml` or git remote to spell it can ask the server
+  instead of guessing from its checkout folder. A restricted repository the
+  caller holds no grant on is absent by name and id, exactly as search hides
+  it. (#2190)
 
 ### Fixed
 

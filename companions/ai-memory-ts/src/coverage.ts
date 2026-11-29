@@ -112,6 +112,10 @@ export const TOOL_COVERAGE: Readonly<Record<string, ToolClassification>> = {
     ],
   },
   memory_status: { status: "wrapped", methods: ["status"], phase: 1, sends: [...SCOPE] },
+  memory_list_projects: {
+    status: "not_exposed",
+    reason: "scope discovery for agents; a typed client already knows the scope it was configured with",
+  },
   memory_handoff_begin: {
     status: "wrapped",
     methods: ["handoffs.begin"],

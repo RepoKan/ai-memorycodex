@@ -443,6 +443,23 @@
     },
     "required": []
   },
+  "memory_list_projects": {
+    "properties": {
+      "limit": {
+        "type": [
+          "integer",
+          "null"
+        ]
+      },
+      "workspace": {
+        "type": [
+          "null",
+          "string"
+        ]
+      }
+    },
+    "required": []
+  },
   "memory_message_cancel": {
     "properties": {
       "message_id": {
