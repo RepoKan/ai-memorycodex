@@ -6049,6 +6049,96 @@ mod tests {
         );
     }
 
+    /// Boundary row 14: a workspace rollup is a count of the rows the caller
+    /// may read, never of the rows that exist. Two leaks live here that a
+    /// project-level test cannot see -- an unreadable sibling inside a shared
+    /// workspace, which inflates `project_count`, `page_count` and
+    /// `last_updated` together, and a workspace whose every repository is
+    /// restricted, whose name alone (often an organisation's) is the leak. The
+    /// operator control carries the real counts, so a blanket zero fails.
+    #[tokio::test]
+    async fn list_workspaces_with_stats_counts_only_repositories_the_viewer_may_read() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let shared = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let _open = store
+            .writer
+            .get_or_create_project(shared, "open-project", None)
+            .await
+            .unwrap();
+        let secret = store
+            .writer
+            .get_or_create_project(shared, "secret-project", None)
+            .await
+            .unwrap();
+        let vault = store.writer.get_or_create_workspace("vault").await.unwrap();
+        let vault_project = store
+            .writer
+            .get_or_create_project(vault, "vault-project", None)
+            .await
+            .unwrap();
+        store
+            .writer
+            .set_access_mode(secret, crate::AccessMode::Restricted)
+            .await
+            .unwrap();
+        store
+            .writer
+            .set_access_mode(vault_project, crate::AccessMode::Restricted)
+            .await
+            .unwrap();
+        store
+            .writer
+            .upsert_page(sample_page(shared, secret, "secret.md", "classified"))
+            .await
+            .unwrap();
+
+        let outsider = ai_memory_core::UserId::new();
+        let seen = store
+            .reader
+            .list_workspaces_with_stats(Some(outsider))
+            .await
+            .unwrap();
+
+        // Adversarial: the restricted sibling is absent from every count, and a
+        // workspace with nothing readable is absent entirely.
+        assert_eq!(
+            seen.iter()
+                .map(|w| w.workspace_name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["default"],
+            "an unreadable workspace must not be listed at all: {seen:?}"
+        );
+        assert_eq!(
+            seen[0].project_count, 1,
+            "only the readable sibling may count: {seen:?}"
+        );
+        assert_eq!(
+            seen[0].page_count, 0,
+            "a page inside an unreadable project must not count: {seen:?}"
+        );
+        assert_eq!(
+            seen[0].last_updated, None,
+            "nor may that page's timestamp surface: {seen:?}"
+        );
+
+        // Control: the operator's rollup still counts both repositories and the
+        // page, so zeroing the counts would not pass for a working guard.
+        let all = store.reader.list_workspaces_with_stats(None).await.unwrap();
+        assert_eq!(all.len(), 2, "the operator sees both workspaces: {all:?}");
+        let operator_shared = all
+            .iter()
+            .find(|w| w.workspace_name == "default")
+            .unwrap_or_else(|| panic!("the shared workspace is missing: {all:?}"));
+        assert_eq!(operator_shared.project_count, 2, "{all:?}");
+        assert_eq!(operator_shared.page_count, 1, "{all:?}");
+        assert!(operator_shared.last_updated.is_some(), "{all:?}");
+    }
+
     #[tokio::test]
     async fn list_pages_returns_latest_pages_for_project() {
         let tmp = TempDir::new().unwrap();
