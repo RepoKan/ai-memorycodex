@@ -28657,6 +28657,157 @@ mod tests {
         );
     }
 
+    /// Boundary row 14: the listing's `workspaces` rollup is the same filtered
+    /// answer one level up, so it must count only what the caller may read.
+    /// Two leaks are visible only here — `project_count`/`page_count`
+    /// overstating a shared workspace by its restricted sibling, and a
+    /// workspace whose every repository is restricted appearing by name. The
+    /// operator control carries the real counts, so a blanket zero fails.
+    #[tokio::test]
+    async fn memory_list_projects_workspace_rollup_counts_only_readable_repositories() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let shared = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let open = store
+            .writer
+            .get_or_create_project(shared, "open-project", None)
+            .await
+            .unwrap();
+        let secret = store
+            .writer
+            .get_or_create_project(shared, "secret-project", None)
+            .await
+            .unwrap();
+        let vault = store.writer.get_or_create_workspace("vault").await.unwrap();
+        let vault_project = store
+            .writer
+            .get_or_create_project(vault, "vault-project", None)
+            .await
+            .unwrap();
+        store
+            .writer
+            .set_access_mode(secret, ai_memory_store::AccessMode::Restricted)
+            .await
+            .unwrap();
+        store
+            .writer
+            .set_access_mode(vault_project, ai_memory_store::AccessMode::Restricted)
+            .await
+            .unwrap();
+        store
+            .writer
+            .upsert_page(NewPage {
+                workspace_id: shared,
+                project_id: secret,
+                path: PagePath::new("classified.md").unwrap(),
+                title: "Classified".into(),
+                body: "# Classified\n\nnot for bob.".into(),
+                tier: Tier::Semantic,
+                frontmatter_json: serde_json::json!({}),
+                pinned: false,
+                links: Vec::new(),
+                author_id: None,
+                expires_at: None,
+                entities: Vec::new(),
+                evidence: Vec::new(),
+            })
+            .await
+            .unwrap();
+        let bob = store
+            .writer
+            .create_human_user(
+                NewUser {
+                    username: "bob".into(),
+                    name: None,
+                    email: None,
+                },
+                ai_memory_core::UserRole::User,
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+        let server = AiMemoryServer::new(store.reader.clone(), store.writer.clone(), shared, open);
+        let as_bob = || {
+            let mut parts = test_parts_default();
+            parts.extensions.insert(AuthLevel::User);
+            parts.extensions.insert(bob);
+            parts
+                .extensions
+                .insert(ai_memory_core::AuthorizedViewer(bob));
+            OptionalParts(parts)
+        };
+        let list = || ListProjectsArgs {
+            workspace: None,
+            limit: None,
+        };
+
+        let listed = call_tool_json(
+            server
+                .memory_list_projects(Parameters(list()), as_bob())
+                .await
+                .unwrap(),
+        );
+        let rollups = listed["workspaces"].as_array().unwrap();
+
+        // Adversarial: neither the count nor the name of what bob cannot read.
+        assert_eq!(
+            rollups
+                .iter()
+                .map(|row| row["workspace_name"].clone())
+                .collect::<Vec<_>>(),
+            vec![serde_json::json!("default")],
+            "a workspace with nothing readable must not appear: {listed}"
+        );
+        assert_eq!(
+            rollups[0]["project_count"],
+            serde_json::json!(1),
+            "the rollup must count only the readable sibling: {listed}"
+        );
+        assert_eq!(
+            rollups[0]["page_count"],
+            serde_json::json!(0),
+            "a page in an unreadable project must not count: {listed}"
+        );
+        assert!(
+            rollups[0]["last_updated"].is_null(),
+            "nor may its timestamp surface: {listed}"
+        );
+
+        // Control: the operator's rollup still carries both repositories, the
+        // page and the all-restricted workspace, so zeroing fails this test.
+        let operator = call_tool_json(
+            server
+                .memory_list_projects(Parameters(list()), OptionalParts(test_parts_default()))
+                .await
+                .unwrap(),
+        );
+        let operator_rollups = operator["workspaces"].as_array().unwrap();
+        let shared_row = operator_rollups
+            .iter()
+            .find(|row| row["workspace_name"] == serde_json::json!("default"))
+            .unwrap_or_else(|| panic!("the shared workspace is missing: {operator}"));
+        assert_eq!(
+            shared_row["project_count"],
+            serde_json::json!(2),
+            "{operator}"
+        );
+        assert_eq!(shared_row["page_count"], serde_json::json!(1), "{operator}");
+        assert!(!shared_row["last_updated"].is_null(), "{operator}");
+        assert_eq!(
+            operator_rollups
+                .iter()
+                .find(|row| row["workspace_name"] == serde_json::json!("vault"))
+                .map(|row| row["project_count"].clone()),
+            Some(serde_json::json!(1)),
+            "the operator sees the all-restricted workspace: {operator}"
+        );
+    }
+
     #[test]
     fn tool_write_classification_fails_toward_write() {
         for read in [
